@@ -2036,7 +2036,11 @@ void net_dhcpv4_stop(struct net_if *iface)
 		break;
 
 	case NET_DHCPV4_RENEWING:
+	case NET_DHCPV4_REBINDING:
 	case NET_DHCPV4_BOUND:
+		/* All three hold the leased address: REBINDING keeps it until
+		 * the lease runs out.
+		 */
 		if (!net_if_ipv4_addr_rm(iface,
 					 &iface->config.dhcpv4.requested_ip)) {
 			NET_DBG("Failed to remove addr from iface");
@@ -2047,7 +2051,6 @@ void net_dhcpv4_stop(struct net_if *iface)
 	case NET_DHCPV4_INIT_REBOOT:
 	case NET_DHCPV4_SELECTING:
 	case NET_DHCPV4_REQUESTING:
-	case NET_DHCPV4_REBINDING:
 	case NET_DHCPV4_DECLINE:
 		iface->config.dhcpv4.state = NET_DHCPV4_DISABLED;
 		NET_DBG("state=%s",

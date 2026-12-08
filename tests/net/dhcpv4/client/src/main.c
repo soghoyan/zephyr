@@ -349,6 +349,7 @@ static bool init_reboot_request_seen;
 static bool reject_init_reboot;
 static bool drop_init_reboot;
 static uint8_t init_reboot_request_count;
+static bool drop_requests;
 
 #define EVT_ADDR_ADD        BIT(0)
 #define EVT_ADDR_DEL        BIT(1)
@@ -389,6 +390,7 @@ static void dhcp_test_reset_iface(struct net_if *iface)
 	reject_init_reboot = false;
 	drop_init_reboot = false;
 	init_reboot_request_count = 0U;
+	drop_requests = false;
 }
 
 static void dhcpv4_tests_before(void *fixture)
@@ -723,6 +725,11 @@ static int tester_send(const struct device *dev, struct net_pkt *pkt)
 		init_reboot_request_seen |= is_init_reboot;
 		if (is_init_reboot) {
 			init_reboot_request_count++;
+		}
+
+		if (drop_requests) {
+			/* A server that has stopped answering: no renewal. */
+			return 0;
 		}
 
 		if (drop_init_reboot && is_init_reboot) {
@@ -1318,6 +1325,56 @@ ZTEST(dhcpv4_tests, test_discover_retransmission_keeps_xid)
 			      "0x%08x; a retransmission is the same transaction",
 			      i, discover_xids[i], discover_xids[0]);
 	}
+}
+
+/* A lease that can no longer be renewed is still an address on the interface
+ * until it runs out, so a client stopped in REBINDING has to take the address
+ * away as it does in BOUND and RENEWING. One left behind makes the next lease
+ * for it a silent re-add, with no NET_EVENT_IPV4_ADDR_ADD for whoever waits
+ * for one, and keeps the slot a lease for another address needs.
+ */
+ZTEST(dhcpv4_tests, test_stop_in_rebinding_removes_address)
+{
+	struct net_if *iface;
+	uint32_t evt;
+
+	iface = net_if_get_first_by_type(&NET_L2_GET_NAME(DUMMY));
+	zassert_not_null(iface, "Interface not available");
+
+	net_dhcpv4_start(iface);
+	evt = k_event_wait(&events, EVT_ADDR_ADD, false, WAIT_TIME);
+	zassert_equal(evt, EVT_ADDR_ADD, "No lease to begin with");
+
+	/* The server goes deaf: T1 passes unanswered, then T2, hours into the
+	 * lease. native_sim fast-forwards idle time, so this costs no wall
+	 * clock.
+	 */
+	drop_requests = true;
+	for (int i = 0; i < 12 * 60 &&
+			iface->config.dhcpv4.state != NET_DHCPV4_REBINDING; i++) {
+		k_sleep(K_MINUTES(1));
+	}
+	zassert_equal(iface->config.dhcpv4.state, NET_DHCPV4_REBINDING,
+		      "Expected REBINDING, the client is in %s",
+		      net_dhcpv4_state_name(iface->config.dhcpv4.state));
+	zassert_not_null(net_if_ipv4_get_global_addr(iface, NET_ADDR_PREFERRED),
+			 "The lease has not run out, the address should be there");
+
+	k_event_clear(&events, EVT_ADDR_ADD | EVT_ADDR_DEL);
+	net_dhcpv4_stop(iface);
+
+	evt = k_event_wait(&events, EVT_ADDR_DEL, false, K_SECONDS(1));
+	zassert_equal(evt, EVT_ADDR_DEL, "No address removal on a stop in REBINDING");
+	zassert_is_null(net_if_ipv4_get_global_addr(iface, NET_ADDR_PREFERRED),
+			"The address outlived the client that held its lease");
+
+	/* The next lease, for the same address, is announced like a first. */
+	drop_requests = false;
+	net_dhcpv4_start(iface);
+	evt = k_event_wait(&events, EVT_ADDR_ADD, false, WAIT_TIME);
+	zassert_equal(evt, EVT_ADDR_ADD, "The next lease was not announced");
+
+	net_dhcpv4_stop(iface);
 }
 
 ZTEST_SUITE(dhcpv4_tests, NULL, NULL, dhcpv4_tests_before, NULL, NULL);
