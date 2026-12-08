@@ -139,6 +139,29 @@ K_MSGQ_DEFINE(esp32_wifi_event_msgq, sizeof(struct esp32_wifi_event),
 	      CONFIG_ESP32_WIFI_EVENT_QUEUE_SIZE, 4);
 
 /*
+ * The connect in flight. Its result is owed from the moment the request is
+ * accepted until it has been raised, once: a success when the station is
+ * usable (with CONFIG_WIFI_STA_AUTO_DHCPV4 that is the address lease), a
+ * failure when the link goes first. The work item is the deadline the request
+ * asked for (wifi_connect_req_params.timeout); it belongs to that one connect
+ * and is cancelled by whatever ends it.
+ */
+static void esp32_wifi_connect_timeout_work(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(esp32_connect_timeout_work, esp32_wifi_connect_timeout_work);
+static const char esp32_wifi_connect_timeout_event[] = "connect timeout";
+static atomic_t esp32_connect_result_owed;
+static atomic_t esp32_connect_timed_out;
+static atomic_t esp32_connect_seq;
+
+static void esp32_wifi_raise_connect_success(void)
+{
+	if (atomic_cas(&esp32_connect_result_owed, 1, 0)) {
+		(void)k_work_cancel_delayable(&esp32_connect_timeout_work);
+		wifi_mgmt_raise_connect_result_event(esp32_wifi_iface, WIFI_STATUS_CONN_SUCCESS);
+	}
+}
+
+/*
  * Set the station IPv4 address in the Wi-Fi stack. The address is only reported
  * when it is usable and the station is associated. A static address is usually
  * set before the connection, so the connect handler calls this as well.
@@ -178,7 +201,10 @@ static void wifi_event_handler(uint64_t mgmt_event, struct net_if *iface, void *
 		break;
 #if defined(CONFIG_WIFI_STA_AUTO_DHCPV4)
 	case NET_EVENT_IPV4_DHCP_BOUND:
-		wifi_mgmt_raise_connect_result_event(iface, WIFI_STATUS_CONN_SUCCESS);
+		/* The lease that completes a connect; a renewal owes nothing. */
+		if (esp32_data.state == ESP32_STA_CONNECTED) {
+			esp32_wifi_raise_connect_success();
+		}
 		break;
 #endif
 	default:
@@ -509,14 +535,69 @@ static void esp_wifi_handle_sta_connect_event(void *event_data)
 #if defined(CONFIG_WIFI_STA_AUTO_DHCPV4)
 	net_dhcpv4_start(esp32_wifi_iface);
 #else
-	wifi_mgmt_raise_connect_result_event(esp32_wifi_iface, WIFI_STATUS_CONN_SUCCESS);
+	esp32_wifi_raise_connect_success();
 #endif
+}
+
+/*
+ * The deadline of a connect. The work item only hands it to the event task:
+ * the disconnect blocks on the Wi-Fi library, which a timer handler must not,
+ * and the system work queue's stack is the application's to size.
+ */
+static void esp32_wifi_connect_timeout_work(struct k_work *work)
+{
+	struct esp32_wifi_event evt = {
+		.base = esp32_wifi_connect_timeout_event,
+		.id = (int32_t)atomic_get(&esp32_connect_seq),
+	};
+
+	if (k_msgq_put(&esp32_wifi_event_msgq, &evt, K_NO_WAIT) != 0) {
+		(void)k_work_reschedule(k_work_delayable_from_work(work), K_MSEC(100));
+	}
+}
+
+/* Runs on the event task, between the events of the connect it ends. */
+static void esp32_wifi_handle_connect_timeout(int32_t seq)
+{
+	/* A deadline queued behind the event that ended its connect is not
+	 * the deadline of the connect that followed.
+	 */
+	if (seq != (int32_t)atomic_get(&esp32_connect_seq) ||
+	    !atomic_get(&esp32_connect_result_owed)) {
+		return;
+	}
+
+#if defined(CONFIG_WIFI_STA_AUTO_DHCPV4)
+	/* The lease is only learnt from an event, and the event queue drops
+	 * one it has no room for. Read the client before giving up on a link
+	 * that has its address.
+	 */
+	enum net_dhcpv4_state dhcp = esp32_wifi_iface->config.dhcpv4.state;
+
+	if (esp32_data.state == ESP32_STA_CONNECTED &&
+	    (dhcp == NET_DHCPV4_BOUND || dhcp == NET_DHCPV4_RENEWING ||
+	     dhcp == NET_DHCPV4_REBINDING)) {
+		esp32_wifi_raise_connect_success();
+		return;
+	}
+#endif
+
+	LOG_WRN("Connect timed out %s", esp32_data.state == ESP32_STA_CONNECTED
+						? "without an address" : "before association");
+
+	/* The disconnect event reports the failure and ends the connect. */
+	atomic_set(&esp32_connect_timed_out, 1);
+	if (esp_wifi_disconnect() != ESP_OK) {
+		LOG_ERR("Failed to end the connect that timed out");
+		atomic_set(&esp32_connect_timed_out, 0);
+	}
 }
 
 static void esp_wifi_handle_sta_disconnect_event(void *event_data)
 {
 	wifi_event_sta_disconnected_t *event = (wifi_event_sta_disconnected_t *)event_data;
 	struct wifi_status result;
+	bool owed, timed_out;
 
 #if defined(CONFIG_WIFI_ESP32_MESH)
 	/* The mesh stack owns the station link and reconnects on its own. */
@@ -525,11 +606,25 @@ static void esp_wifi_handle_sta_disconnect_event(void *event_data)
 	}
 #endif
 
+	/* Whatever the reason, the connect in flight ends here. */
+	(void)k_work_cancel_delayable(&esp32_connect_timeout_work);
+	owed = atomic_cas(&esp32_connect_result_owed, 1, 0);
+	timed_out = atomic_cas(&esp32_connect_timed_out, 1, 0);
+
 	if (esp32_data.state == ESP32_STA_CONNECTED) {
 		net_if_dormant_on(esp32_wifi_iface);
 #if defined(CONFIG_WIFI_STA_AUTO_DHCPV4)
 		net_dhcpv4_stop(esp32_wifi_iface);
 #endif
+		if (owed) {
+			/* Associated, but the link went before it was usable:
+			 * the connect failed, and nobody was told of a
+			 * connection that a disconnect result could end.
+			 */
+			result.conn_status = WIFI_STATUS_CONN_TIMEOUT;
+			wifi_mgmt_raise_connect_result_event(esp32_wifi_iface, result.status);
+			goto out;
+		}
 		switch (event->reason) {
 		case WIFI_REASON_ASSOC_LEAVE:
 			result.disconn_reason = WIFI_REASON_DISCONN_USER_REQUEST;
@@ -545,6 +640,9 @@ static void esp_wifi_handle_sta_disconnect_event(void *event_data)
 			break;
 		}
 		wifi_mgmt_raise_disconnect_result_event(esp32_wifi_iface, result.status);
+	} else if (timed_out) {
+		result.conn_status = WIFI_STATUS_CONN_TIMEOUT;
+		wifi_mgmt_raise_connect_result_event(esp32_wifi_iface, result.status);
 	} else {
 		switch (event->reason) {
 		case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
@@ -568,11 +666,14 @@ static void esp_wifi_handle_sta_disconnect_event(void *event_data)
 		}
 		wifi_mgmt_raise_connect_result_event(esp32_wifi_iface, result.status);
 	}
+out:
 	LOG_DBG("Disconnect reason: %d", event->reason);
 
 	if (IS_ENABLED(CONFIG_ESP32_WIFI_STA_RECONNECT) &&
 	    (event->reason != WIFI_REASON_ASSOC_LEAVE)) {
 		esp32_data.state = ESP32_STA_CONNECTING;
+		/* A connect of the driver's own: a result, no deadline. */
+		atomic_set(&esp32_connect_result_owed, 1);
 		esp_wifi_connect();
 	} else {
 		esp32_data.state = ESP32_STA_STARTED;
@@ -1062,6 +1163,11 @@ static void esp32_wifi_event_task(void *p1, void *p2, void *p3)
 	while (true) {
 		k_msgq_get(&esp32_wifi_event_msgq, &evt, K_FOREVER);
 
+		if (evt.base == esp32_wifi_connect_timeout_event) {
+			esp32_wifi_handle_connect_timeout(evt.id);
+			continue;
+		}
+
 		esp_wifi_event_handler(evt.base, evt.id, evt.data_size ? evt.data : NULL,
 				       evt.data_size, 0);
 
@@ -1367,9 +1473,23 @@ static int esp32_wifi_connect(const struct device *dev __unused, struct net_if *
 		return -EINVAL;
 	}
 
+	/* The request is accepted from here on: its result is owed, and its
+	 * deadline, when it has one (SYS_FOREVER_MS and zero mean none), runs.
+	 * Both are set before the library is asked, whose events may come
+	 * before it returns. A request refused above touches neither.
+	 */
+	atomic_inc(&esp32_connect_seq);
+	atomic_set(&esp32_connect_timed_out, 0);
+	atomic_set(&esp32_connect_result_owed, 1);
+	if (params->timeout > 0) {
+		(void)k_work_reschedule(&esp32_connect_timeout_work, K_SECONDS(params->timeout));
+	}
+
 	ret = esp_wifi_connect();
 	if (ret) {
 		LOG_ERR("Failed to connect to Wi-Fi access point (%d)", ret);
+		(void)k_work_cancel_delayable(&esp32_connect_timeout_work);
+		atomic_set(&esp32_connect_result_owed, 0);
 		data->state = ESP32_STA_STARTED;
 		return -EAGAIN;
 	}
