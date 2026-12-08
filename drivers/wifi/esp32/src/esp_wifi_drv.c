@@ -672,7 +672,11 @@ out:
 	if (IS_ENABLED(CONFIG_ESP32_WIFI_STA_RECONNECT) &&
 	    (event->reason != WIFI_REASON_ASSOC_LEAVE)) {
 		esp32_data.state = ESP32_STA_CONNECTING;
-		/* A connect of the driver's own: a result, no deadline. */
+		/* A connect of the driver's own: a result, no deadline. A new
+		 * sequence, so that a deadline of the connect it follows,
+		 * already queued, does not end it.
+		 */
+		atomic_inc(&esp32_connect_seq);
 		atomic_set(&esp32_connect_result_owed, 1);
 		esp_wifi_connect();
 	} else {
