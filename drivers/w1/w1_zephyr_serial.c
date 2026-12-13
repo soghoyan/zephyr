@@ -276,6 +276,7 @@ static int w1_serial_init(const struct device *dev)
 	}
 
 	data->overdrive_active = false;
+	k_mutex_init(&data->master_data.bus_lock);
 
 	LOG_DBG("w1-serial initialized, with %d slave devices", cfg->master_config.slave_count);
 	return 0;
