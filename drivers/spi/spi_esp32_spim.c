@@ -105,6 +105,18 @@ static inline void spi_esp32_complete(const struct device *dev,
 #endif
 }
 
+/* Make the next transfer configure the controller again. Only once nothing
+ * reads the configuration of the current one any more.
+ */
+static inline void spi_esp32_drop_config(struct spi_context *ctx)
+{
+	/* Without a configuration spi_release() cannot deassert a CS that
+	 * SPI_HOLD_ON_CS left asserted
+	 */
+	_spi_context_cs_control(ctx, false, true);
+	ctx->config = NULL;
+}
+
 #ifdef SOC_GDMA_SUPPORTED
 static int spi_esp32_gdma_config(const struct device *dev, uint8_t dir, uint8_t *buf, size_t len)
 {
@@ -163,6 +175,19 @@ static int spi_esp32_gdma_start(const struct device *dev, uint8_t dir)
 
 	return dma_start(cfg->dma_dev, dma_channel);
 }
+
+static void spi_esp32_dma_abort(const struct device *dev)
+{
+	const struct spi_esp32_config *cfg = dev->config;
+	struct spi_esp32_data *data = dev->data;
+
+	if (data->trans_config.rcv_buffer) {
+		dma_stop(cfg->dma_dev, cfg->dma_rx_ch);
+	}
+	if (data->trans_config.send_buffer) {
+		dma_stop(cfg->dma_dev, cfg->dma_tx_ch);
+	}
+}
 #else  /* !SOC_GDMA_SUPPORTED - ESP32/ESP32-S2 integrated SPI-DMA */
 
 /* Setup DMA descriptor for ESP32/ESP32-S2 integrated DMA */
@@ -206,6 +231,14 @@ static void spi_esp32_dma_tx_start(const struct device *dev, uint8_t *buf, size_
 	spi_hal_hw_prepare_tx(hw);
 	spi_dma_ll_tx_start((spi_dma_dev_t *)hw, 0, &data->dma_desc_tx);
 }
+
+static void spi_esp32_dma_abort(const struct device *dev)
+{
+	const struct spi_esp32_config *cfg = dev->config;
+
+	spi_dma_ll_rx_reset((spi_dma_dev_t *)cfg->spi, 0);
+	spi_dma_ll_tx_reset((spi_dma_dev_t *)cfg->spi, 0);
+}
 #endif /* SOC_GDMA_SUPPORTED */
 
 static int IRAM_ATTR spi_esp32_transfer(const struct device *dev)
@@ -227,6 +260,7 @@ static int IRAM_ATTR spi_esp32_transfer(const struct device *dev)
 	size_t dma_len_tx = MIN(ctx->tx_len * data->dfs, SPI_DMA_MAX_BUFFER_SIZE);
 	size_t dma_len_rx = MIN(ctx->rx_len * data->dfs, SPI_DMA_MAX_BUFFER_SIZE);
 	bool prepare_data = true;
+	uint32_t wait_us;
 	int err = 0;
 
 	if (cfg->dma_enabled) {
@@ -402,8 +436,17 @@ static int IRAM_ATTR spi_esp32_transfer(const struct device *dev)
 	spi_hal_user_start(hal);
 	spi_context_update_tx(&data->ctx, data->dfs, transfer_len_frames);
 
-	while (!spi_hal_usr_is_done(hal)) {
-		/* nop */
+	wait_us = (uint64_t)bit_len * USEC_PER_SEC / ctx->config->frequency +
+		  CONFIG_SPI_COMPLETION_TIMEOUT_TOLERANCE * USEC_PER_MSEC;
+
+	if (!WAIT_FOR(spi_hal_usr_is_done(hal), wait_us, k_busy_wait(1))) {
+		LOG_ERR("Chunk did not end");
+		err = -ETIMEDOUT;
+		if (cfg->dma_enabled) {
+			/* The DMA must not touch the buffers freed below */
+			spi_esp32_dma_abort(dev);
+		}
+		goto free;
 	}
 
 #if defined(SOC_GDMA_SUPPORTED)
@@ -581,6 +624,13 @@ static void IRAM_ATTR spi_esp32_isr(void *arg)
 	} while (ret == 0 && spi_esp32_transfer_ongoing(data));
 
 	spi_esp32_complete(dev, data, cfg->spi, ret);
+
+#ifdef CONFIG_SPI_ASYNC
+	/* transceive() does it for a synchronous transfer, after its wait */
+	if (ret == -ETIMEDOUT && data->ctx.asynchronous) {
+		spi_esp32_drop_config(&data->ctx);
+	}
+#endif
 
 #if CONFIG_PM
 	spi_esp32_pm_policy_state_lock_put(dev);
@@ -971,7 +1021,12 @@ static int IRAM_ATTR spi_esp32_configure(const struct device *dev,
 #if !defined(CONFIG_SOC_SERIES_ESP32) && !defined(CONFIG_SOC_SERIES_ESP32S2) &&                    \
 	!defined(DT_SPI_CTX_HAS_NO_CS_GPIOS)
 	if ((ctx->num_cs_gpios != 0) && (hal_dev->mode & (SPI_MODE_CPOL | SPI_MODE_CPHA))) {
-		spi_esp32_transfer(dev);
+		int err = spi_esp32_transfer(dev);
+
+		if (err) {
+			ctx->config = NULL;
+			return err;
+		}
 	}
 #endif
 
@@ -1061,6 +1116,7 @@ static int transceive(const struct device *dev,
 			spi_ll_disable_int(cfg->spi);
 			spi_ll_clear_int_stat(cfg->spi);
 			spi_context_cs_control(&data->ctx, false);
+			spi_esp32_drop_config(&data->ctx);
 #ifdef CONFIG_PM
 			spi_esp32_pm_policy_state_lock_put(dev);
 #endif
@@ -1076,6 +1132,9 @@ static int transceive(const struct device *dev,
 	} while (ret == 0 && spi_esp32_transfer_ongoing(data));
 
 	spi_esp32_complete(dev, data, cfg->spi, ret);
+	if (ret == -ETIMEDOUT) {
+		spi_esp32_drop_config(&data->ctx);
+	}
 
 #endif  /* CONFIG_SPI_ESP32_INTERRUPT */
 
